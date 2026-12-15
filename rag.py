@@ -8,7 +8,7 @@ EMBED_MODEL = "nomic-embed-text"
 
 client = chromadb.PersistentClient(path=DB_FOLDER)
 
-collection = client.get_collection(
+collection = client.get_or_create_collection(
     name="railway_documents"
 )
 

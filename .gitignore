@@ -5,4 +5,3 @@ __pycache__/
 .env
 chroma_db/
 .streamlit/secrets.toml
-data/*.pdf
