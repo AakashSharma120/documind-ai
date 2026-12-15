@@ -35,6 +35,7 @@ Upload a PDF, ask questions about its contents, and receive clear answers based 
 
 ## 🧠 How It Works
 
+![DocuMind AI Architecture](images/architecture.png)
 DocuMind AI uses a Retrieval-Augmented Generation (RAG) approach.
 
 Instead of asking an AI model to answer using only its general knowledge, the application first retrieves relevant information from the available PDF documents and then uses that information to generate an answer.
