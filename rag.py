@@ -1,138 +1,286 @@
 
-import ollama
+import os
+import io
+import hashlib
 import chromadb
+import streamlit as st
+from pypdf import PdfReader
+from groq import Groq
 
 DB_FOLDER = "chroma_db"
-LLM_MODEL = "llama3.2"
-EMBED_MODEL = "nomic-embed-text"
+LLM_MODEL = "openai/gpt-oss-20b"
+
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 200
 
 client = chromadb.PersistentClient(path=DB_FOLDER)
 
-collection = client.get_or_create_collection(
+railway_collection = client.get_or_create_collection(
     name="railway_documents"
 )
 
 
-def retrieve_documents(question, top_k=4):
+def get_groq_client():
+    api_key = os.getenv("GROQ_API_KEY")
 
-    question_embedding = ollama.embed(
-        model=EMBED_MODEL,
-        input=question
-    )["embeddings"][0]
+    if not api_key:
+        try:
+            api_key = st.secrets["GROQ_API_KEY"]
+        except Exception:
+            api_key = None
 
-    results = collection.query(
-        query_embeddings=[question_embedding],
-        n_results=min(top_k, collection.count()),
-        include=["documents", "metadatas", "distances"]
+    if not api_key:
+        raise ValueError("Groq API key is missing.")
+
+    return Groq(api_key=api_key)
+
+
+def generate_response(prompt, max_tokens=1500):
+    groq_client = get_groq_client()
+
+    response = groq_client.chat.completions.create(
+        model=LLM_MODEL,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a helpful railway PDF assistant. "
+                    "Give accurate, clear and easy-to-understand answers. "
+                    "Never invent information."
+                )
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        temperature=0.2,
+        max_completion_tokens=max_tokens
     )
 
-    retrieved_docs = []
-
-    for document, metadata, distance in zip(
-        results["documents"][0],
-        results["metadatas"][0],
-        results["distances"][0]
-    ):
-        retrieved_docs.append({
-            "text": document,
-            "source": metadata["source"],
-            "page": metadata["page"],
-            "distance": distance
-        })
-
-    return retrieved_docs
+    return response.choices[0].message.content
 
 
-def generate_answer(question):
+def split_text(text):
+    chunks = []
+    start = 0
 
-    documents = retrieve_documents(question)
+    while start < len(text):
+        end = start + CHUNK_SIZE
+        chunk = text[start:end].strip()
+
+        if chunk:
+            chunks.append(chunk)
+
+        start += CHUNK_SIZE - CHUNK_OVERLAP
+
+    return chunks
+
+
+def get_user_collection(session_id):
+    collection_name = "user_" + session_id[:32]
+
+    return client.get_or_create_collection(
+        name=collection_name
+    )
+
+
+def add_uploaded_pdf(uploaded_file, session_id):
+    pdf_bytes = uploaded_file.getvalue()
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+
+    filename = uploaded_file.name
+    file_hash = hashlib.sha256(pdf_bytes).hexdigest()
+
+    documents = []
+    ids = []
+    metadatas = []
+    full_text = []
+
+    for page_number, page in enumerate(reader.pages, start=1):
+        text = page.extract_text() or ""
+
+        if not text.strip():
+            continue
+
+        full_text.append(text)
+
+        chunks = split_text(text)
+
+        for chunk_number, chunk in enumerate(chunks):
+            unique_id = hashlib.sha256(
+                f"{file_hash}_{page_number}_{chunk_number}".encode()
+            ).hexdigest()
+
+            documents.append(chunk)
+            ids.append(unique_id)
+
+            metadatas.append({
+                "source": filename,
+                "page": page_number
+            })
 
     if not documents:
+        raise ValueError(
+            "No readable text found in this PDF. "
+            "It may be a scanned document."
+        )
+
+    collection = get_user_collection(session_id)
+
+    collection.upsert(
+        ids=ids,
+        documents=documents,
+        metadatas=metadatas
+    )
+
+    return {
+        "filename": filename,
+        "text": "\n\n".join(full_text),
+        "pages": len(reader.pages),
+        "chunks": len(documents)
+    }
+
+
+def retrieve_documents(question, session_id=None, top_k=4):
+    all_results = []
+
+    collections = [railway_collection]
+
+    if session_id:
+        user_collection = get_user_collection(session_id)
+
+        if user_collection.count() > 0:
+            collections.append(user_collection)
+
+    for collection in collections:
+        count = collection.count()
+
+        if count == 0:
+            continue
+
+        results = collection.query(
+            query_texts=[question],
+            n_results=min(top_k, count)
+        )
+
+        documents = results.get("documents", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
+        distances = results.get("distances", [[]])[0]
+
+        for document, metadata, distance in zip(
+            documents, metadatas, distances
+        ):
+            all_results.append({
+                "text": document,
+                "source": metadata.get("source", "Unknown"),
+                "page": metadata.get("page", "Unknown"),
+                "distance": distance
+            })
+
+    all_results.sort(key=lambda item: item["distance"])
+
+    return all_results[:top_k]
+
+
+def generate_answer(question, session_id=None):
+    sources = retrieve_documents(question, session_id)
+
+    if not sources:
         return {
-            "answer": "No relevant documents were found.",
+            "answer": (
+                "I couldn't find any relevant information. "
+                "Please upload a PDF or check the available railway documents."
+            ),
             "sources": []
         }
 
     context = ""
 
-    for i, doc in enumerate(documents, start=1):
+    for item in sources:
         context += (
-            f"\nDocument {i}:\n"
-            f"Source: {doc['source']}\n"
-            f"Page: {doc['page']}\n"
-            f"Content: {doc['text']}\n"
+            f"\nSource: {item['source']}, "
+            f"Page: {item['page']}\n"
+            f"{item['text']}\n"
         )
 
     prompt = f"""
-You are a helpful Railway and IRCTC information assistant.
+Answer the question using only the document context below.
 
-Answer the user's question using ONLY the provided context.
+If the answer is not available, clearly say so.
+Do not invent facts or use outside information.
 
-Instructions:
-1. Give clear and simple answers.
-2. Do not invent railway rules or information.
-3. If the context does not contain the answer, clearly say:
-   "I could not find this information in the provided documents."
-4. Do not use outside knowledge.
-5. Mention important conditions and exceptions when available.
-
-CONTEXT:
+DOCUMENT CONTEXT:
 {context}
 
-USER QUESTION:
+QUESTION:
 {question}
 
-ANSWER:
+Give a clear and simple answer.
 """
 
-    response = ollama.generate(
-        model=LLM_MODEL,
-        prompt=prompt,
-        options={"temperature": 0.2}
-    )
+    answer = generate_response(prompt)
 
-    sources = []
-
-    for doc in documents:
-        source = {
-            "file": doc["source"],
-            "page": doc["page"]
+    source_list = [
+        {
+            "file": item["source"],
+            "page": item["page"]
         }
-
-        if source not in sources:
-            sources.append(source)
+        for item in sources
+    ]
 
     return {
-        "answer": response["response"],
-        "sources": sources
+        "answer": answer,
+        "sources": source_list
     }
 
 
-if __name__ == "__main__":
+def summarize_pdf(text, filename="Uploaded PDF"):
+    if not text.strip():
+        return "No readable text was found in this PDF."
 
-    print("Railway RAG Assistant")
-    print("Type 'exit' to quit.\n")
+    chunk_size = 12000
 
-    while True:
-        question = input("You: ")
+    chunks = [
+        text[i:i + chunk_size]
+        for i in range(0, len(text), chunk_size)
+    ]
 
-        if question.lower() == "exit":
-            break
+    summaries = []
 
-        try:
-            result = generate_answer(question)
+    for number, chunk in enumerate(chunks, start=1):
+        prompt = f"""
+Summarize part {number} of the PDF named {filename}.
 
-            print("\nAssistant:", result["answer"])
+Include important facts, dates, rules, figures and key points.
+Do not invent information.
 
-            print("\nSources:")
+DOCUMENT:
+{chunk}
+"""
 
-            for source in result["sources"]:
-                print(
-                    f"- {source['file']} "
-                    f"(Page {source['page']})"
-                )
+        summary = generate_response(prompt, max_tokens=1200)
+        summaries.append(summary)
 
-            print("\n" + "-" * 50)
+    if len(summaries) == 1:
+        return summaries[0]
 
-        except Exception as e:
-            print("Error:", e)
+    final_prompt = f"""
+Combine these summaries into one organized summary of {filename}.
+
+Remove repetition and preserve all important information.
+
+SUMMARIES:
+{chr(10).join(summaries)}
+"""
+
+    return generate_response(final_prompt, max_tokens=2000)
+
+
+def clear_uploaded_documents(session_id):
+    collection_name = "user_" + session_id[:32]
+
+    try:
+        client.delete_collection(name=collection_name)
+    except Exception:
+        pass

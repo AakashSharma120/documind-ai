@@ -1,14 +1,12 @@
 
 import os
 import hashlib
-import ollama
 import chromadb
 from pypdf import PdfReader
 
 DATA_FOLDER = "data"
 DB_FOLDER = "chroma_db"
 
-EMBED_MODEL = "nomic-embed-text"
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 200
 BATCH_SIZE = 32
@@ -101,16 +99,9 @@ def ingest_documents():
     for start in range(0, len(documents), BATCH_SIZE):
         end = start + BATCH_SIZE
 
-        batch_documents = documents[start:end]
-        batch_embeddings = ollama.embed(
-            model=EMBED_MODEL,
-            input=batch_documents
-        )["embeddings"]
-
         collection.upsert(
             ids=ids[start:end],
-            documents=batch_documents,
-            embeddings=batch_embeddings,
+            documents=documents[start:end],
             metadatas=metadatas[start:end]
         )
 
