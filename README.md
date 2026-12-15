@@ -8,7 +8,7 @@ Upload a PDF, ask questions about its contents, and receive clear answers based 
 
 🔗 **Live Application:** https://railway-rag-hqwexxfrzwgvtgjrstmcgj.streamlit.app/
 
-🔗 **GitHub Repository:** https://github.com/AakashSharma120/railway-rag
+🔗 **GitHub Repository:** https://github.com/AakashSharma120/documind-ai
 
 ---
 
